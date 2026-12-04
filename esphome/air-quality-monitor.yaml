@@ -1,0 +1,131 @@
+# ESP32-C6 Zigbee Air Quality Monitor – ESPHome configuration
+# Zigbee only (no Wi-Fi): flash and read logs over USB.
+# https://github.com/Mihokjol/air-quality-monitor
+
+esphome:
+  name: air-quality-monitor   # also becomes the Zigbee model ID – keep it in sync with the Z2M converter
+
+esp32:
+  board: esp32-c6-devkitc-1   # do not add "variant" as well – board alone is enough
+  framework:
+    type: esp-idf
+
+logger:
+  logs:
+    sgp4x: INFO   # silences the SGP41 "Stabilizing" lines
+  # In ESPHome 2026.11.1 sensor values only appear in the log at VERBOSE level:
+  # level: VERBOSE   (then tone down noisy components under "logs:")
+
+zigbee:
+  # router: true   → worked on one board, but on another it always joined as End Device and could not receive – see README
+  # polling_interval: 1s   → tried against Reconfigure timeouts, did not help (an RST after flashing did)
+
+i2c:
+  sda: GPIO6
+  scl: GPIO7
+  scan: true   # logs the found addresses at boot (SCD40: 0x62, SGP41: 0x59)
+
+# --- PM module from the Tuya TS0601 air box ---
+# 9600 baud, 7-byte frame:  AA  PM25_H PM25_L  PM10_H PM10_L  CHECKSUM  FF
+# checksum = (byte1 + byte2 + byte3 + byte4) & 0xFF
+uart:
+  id: pm_uart
+  rx_pin: GPIO3
+  baud_rate: 9600
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      timeout: 50ms
+    sequence:
+      - lambda: |-
+          if (bytes.size() < 7) return;
+          const uint8_t *f = &bytes[bytes.size() - 7];
+          if (f[0] != 0xAA || f[6] != 0xFF) return;
+          uint8_t sum = f[1] + f[2] + f[3] + f[4];
+          if (sum != f[5]) return;
+          id(pm25_sensor).publish_state((f[1] << 8) | f[2]);
+          id(pm10_sensor).publish_state((f[3] << 8) | f[4]);
+
+# The order of the sensors below defines the Zigbee endpoints (1..7).
+# If you change the order or add sensors, update the Z2M converter too.
+sensor:
+  # Endpoint 1
+  - platform: template
+    id: pm25_sensor
+    name: "PM2.5"
+    unit_of_measurement: "µg/m³"
+    device_class: pm25
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle_average: 30s
+
+  # Endpoint 2
+  - platform: template
+    id: pm10_sensor
+    name: "PM10"
+    unit_of_measurement: "µg/m³"
+    device_class: pm10
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - throttle_average: 30s
+
+  # Endpoints 3, 4, 5
+  - platform: scd4x
+    id: scd
+    update_interval: 60s
+    temperature_offset: 4.4         # self-heating; measure against a reference thermometer (see docs/calibration.md)
+    altitude_compensation: 105m     # set to your altitude (here: Hatvan, 105 m)
+    automatic_self_calibration: true
+    co2:
+      id: co2
+      name: "CO2"
+    temperature:
+      id: temp
+      name: "Temperature"
+    humidity:
+      id: hum
+      name: "Humidity"
+
+  # Endpoints 6, 7
+  - platform: sgp4x
+    update_interval: 60s
+    voc_index:          # new key name (the old "voc" is removed in ESPHome 2027.2)
+      id: voc
+      name: "VOC index"
+    nox_index:          # new key name (the old "nox" is removed in ESPHome 2027.2)
+      id: nox
+      name: "NOx index"
+    compensation:
+      temperature_source: temp
+      humidity_source: hum
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO9      # on-board BOOT button (strapping pin – the warning is expected)
+      inverted: true
+      mode: input_pullup
+    name: "BOOT button"
+    internal: true       # not exposed over Zigbee
+    on_click:            # hold 5–20 s → Zigbee factory reset
+      - min_length: 5s
+        max_length: 20s
+        then:
+          - zigbee.factory_reset
+    on_multi_click:      # 3 quick presses → CO2 forced recalibration (only in fresh outdoor air!)
+      - timing:
+          - ON for at most 0.5s
+          - OFF for at most 0.5s
+          - ON for at most 0.5s
+          - OFF for at most 0.5s
+          - ON for at most 0.5s
+          - OFF for at least 0.5s
+        then:
+          - scd4x.perform_forced_calibration:
+              id: scd
+              value: 420
